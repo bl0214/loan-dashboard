@@ -1,0 +1,613 @@
+# app.py - AI家庭财务仪表盘（已修复乱码和类型错误）
+# 部署于 Streamlit Cloud
+
+import streamlit as st
+import matplotlib.pyplot as plt
+import pandas as pd
+import math
+import numpy as np
+import requests
+import json
+import io
+from fpdf import FPDF
+from datetime import datetime
+import matplotlib
+import warnings
+
+# 忽略特定警告
+warnings.filterwarnings("ignore", category=UserWarning, module="matplotlib")
+
+# ------------------ 解决 Matplotlib 中文显示问题 ------------------
+try:
+    # 尝试设置中文字体（按优先级）
+    plt.rcParams['font.sans-serif'] = [
+        'Arial Unicode MS',  # macOS
+        'SimHei',           # Windows
+        'Microsoft YaHei',  # Windows
+        'WenQuanYi Micro Hei',  # Linux
+        'DejaVu Sans',      # Conda 环境
+        'sans-serif'
+    ]
+    plt.rcParams['axes.unicode_minus'] = False  # 正常显示负号
+    print("✅ 成功设置中文字体")
+except Exception as e:
+    print(f"⚠️ 字体设置失败: {str(e)}")
+    # 备用方案：使用英文
+    plt.rcParams['font.sans-serif'] = ['DejaVu Sans', 'sans-serif']
+
+# ------------------ 工具函数 ------------------
+
+def calculate_monthly_payment(principal, annual_rate, term_months):
+    """计算等额本息月供"""
+    r = annual_rate / 12
+    if r == 0:
+        return principal / term_months
+    return principal * (r * (1 + r)**term_months) / ((1 + r)**term_months - 1)
+
+def calculate_n_periods_from_payment(principal, annual_rate, monthly_payment):
+    """根据本金、利率和月供计算剩余期数"""
+    r = annual_rate / 12
+    if r == 0:
+        return principal / monthly_payment
+    interest_part = principal * r
+    if monthly_payment <= interest_part:
+        return float('inf')
+    ratio = monthly_payment / (monthly_payment - principal * r)
+    if ratio <= 1:
+        return float('inf')
+    n = math.log(ratio) / math.log(1 + r)
+    return n
+
+def simulate_prepayment(loan_principal, loan_rate, loan_term, initial_prepayment_month, initial_prepayment,
+                        prepayment_amount, prepayment_frequency, reduction_method="shorten_term"):
+    """模拟提前还款过程"""
+    if loan_principal <= 0:
+        return [(0, 0)], 0, 0, 0
+
+    monthly_payment = calculate_monthly_payment(loan_principal, loan_rate, loan_term)
+    current_principal = loan_principal
+    current_month = 0
+    history = [(0, float(current_principal))]
+    total_interest = 0.0
+
+    while current_principal > 1e-3:
+        current_month += 1
+        interest = current_principal * loan_rate / 12
+        principal_part = monthly_payment - interest
+        total_interest += interest
+        current_principal -= principal_part
+
+        if current_principal <= 1e-3:
+            current_principal = 0
+            history.append((current_month, 0.0))
+            break
+
+        # 检查是否提前还款
+        do_prepayment = False
+        prepay_amt = 0
+
+        if current_month == initial_prepayment_month:
+            prepay_amt = initial_prepayment
+            do_prepayment = True
+        elif prepayment_frequency == "yearly" and current_month > initial_prepayment_month:
+            if (current_month - initial_prepayment_month) % 12 == 0:
+                prepay_amt = prepayment_amount
+                do_prepayment = True
+        elif prepayment_frequency == "monthly" and current_month >= initial_prepayment_month:
+            prepay_amt = prepayment_amount
+            do_prepayment = True
+
+        if do_prepayment and current_principal > 1e-3:
+            prepay_amt = min(prepay_amt, current_principal)
+            current_principal -= prepay_amt
+
+            if reduction_method == "shorten_term":
+                new_periods = calculate_n_periods_from_payment(current_principal, loan_rate, monthly_payment)
+            else:  # reduce_payment
+                remaining_original_periods = loan_term - (current_month - 1)
+                if remaining_original_periods > 0:
+                    monthly_payment = calculate_monthly_payment(current_principal, loan_rate, remaining_original_periods)
+
+        history.append((current_month, float(current_principal)))
+
+    return history, current_month, total_interest, monthly_payment
+
+
+# ------------------ 数据清洗工具 ------------------
+def clean_numeric_data(data):
+    """清洗数据，确保是数值类型"""
+    if isinstance(data, (int, float)):
+        return float(data)
+    elif isinstance(data, str):
+        try:
+            return float(data.replace(',', ''))
+        except:
+            return 0.0
+    elif isinstance(data, (list, tuple)):
+        return [clean_numeric_data(x) for x in data]
+    elif isinstance(data, pd.Series):
+        return pd.to_numeric(data, errors='coerce').fillna(0.0)
+    elif isinstance(data, pd.DataFrame):
+        for col in data.columns:
+            if data[col].dtype == object:
+                data[col] = pd.to_numeric(data[col], errors='coerce').fillna(0.0)
+        return data
+    return 0.0
+
+
+def prepare_plot_data(months, balances):
+    """准备绘图数据，确保是数值类型且无NaN"""
+    # 转换为DataFrame
+    df = pd.DataFrame({
+        'month': clean_numeric_data(months),
+        'balance': clean_numeric_data(balances)
+    })
+    
+    # 确保数值类型
+    df['month'] = pd.to_numeric(df['month'], errors='coerce')
+    df['balance'] = pd.to_numeric(df['balance'], errors='coerce')
+    
+    # 清理无效值
+    df = df.dropna(subset=['month', 'balance'])
+    df = df[df['balance'] >= 0]  # 移除负值
+    df = df[np.isfinite(df['balance'])]  # 移除Inf
+    
+    # 按月份排序
+    df = df.sort_values('month').reset_index(drop=True)
+    
+    return df
+
+
+# ------------------ PDF 报告生成器 ------------------
+class PDF(FPDF):
+    def __init__(self):
+        super().__init__()
+        self.has_simhei = False
+        self.has_dejavu = False
+        self.is_unicode = False
+
+        # 尝试加载 SimHei 字体（Windows/Linux）
+        try:
+            # 使用现代方式加载字体，移除 uni=True
+            self.add_font('SimHei', fname='simhei.ttf', uni=True)
+            self.set_font('SimHei', size=12)
+            self.has_simhei = True
+            self.is_unicode = True
+        except FileNotFoundError:
+            st.warning("⚠️ 未找到SimHei字体文件，尝试使用内置DejaVu字体")
+            try:
+                # 使用 DejaVuSans.ttf，支持 Unicode
+                self.add_font('DejaVu', fname='DejaVuSans.ttf', uni=True)
+                self.set_font('DejaVu', size=12)
+                self.has_dejavu = True
+                self.is_unicode = True
+            except FileNotFoundError:
+                st.warning("⚠️ 未找到DejaVu字体文件，改用英文报告")
+                # 回退到 helvetica，但设置为非 Unicode 模式
+                self.set_font('helvetica', size=12)
+                self.is_unicode = False
+
+    def header(self):
+        if self.is_unicode:
+            self.set_font('SimHei' if self.has_simhei else 'DejaVu', 'B', 16)
+        else:
+            self.set_font('helvetica', 'B', 16)
+        # 使用英文替代中文标题，防止乱码
+        title = '家庭财务规划报告' if self.is_unicode else 'Family Financial Report'
+        self.cell(0, 10, title, align='C')
+        self.ln(15)
+
+    def footer(self):
+        self.set_y(-15)
+        if self.is_unicode:
+            self.set_font('SimHei' if self.has_simhei else 'DejaVu', 'I', 8)
+        else:
+            self.set_font('helvetica', 'I', 8)
+        self.cell(0, 10, f'第 {self.page_no()}', align='C')
+
+    def add_title(self, title):
+        if self.is_unicode:
+            self.set_font('SimHei' if self.has_simhei else 'DejaVu', 'B', 14)
+        else:
+            self.set_font('helvetica', 'B', 14)
+        self.cell(0, 10, title, ln=True)
+
+    def add_text(self, text):
+        if self.is_unicode:
+            self.set_font('SimHei' if self.has_simhei else 'DejaVu', '', 12)
+        else:
+            self.set_font('helvetica', '', 12)
+        self.multi_cell(0, 8, text)
+        self.ln(5)
+
+    def add_image(self, img, w=180):
+        self.image(img, x=10, w=w)
+        self.ln(10)
+
+
+def generate_pdf_report(data_dict, figs):
+    """生成PDF报告"""
+    pdf = PDF()
+    pdf.add_page()
+    pdf.set_auto_page_break(auto=True, margin=15)
+
+    # 封面
+    pdf.add_title("家庭财务规划报告")
+    pdf.add_text(f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    pdf.add_text("本报告基于您的贷款与财务数据生成，供参考决策。")
+    pdf.ln(10)
+
+    # 贷款概览
+    pdf.add_title("1. 贷款信息")
+    loan_info = (
+        f"总贷款额：{data_dict['total_loan']:,.0f} 元\n"
+        f"贷款期限：{data_dict['term_years']} 年\n"
+        f"综合利率：{data_dict['rate']*100:.2f}%\n"
+        f"初始月供：{data_dict['initial_payment']:.0f} 元\n"
+        f"提前还款策略：{data_dict['prepayment_strategy']}\n"
+        f"还清时间：{data_dict['final_month']} 个月（约 {data_dict['final_month']//12} 年 {data_dict['final_month']%12} 个月）\n"
+        f"总支付利息：{data_dict['total_interest']:,.0f} 元"
+    )
+    pdf.add_text(loan_info)
+
+    # 图表
+    for title, fig in figs.items():
+        pdf.add_title(f"2. {title}")
+        img_buffer = io.BytesIO()
+        fig.savefig(img_buffer, format='png', bbox_inches='tight')
+        img_buffer.seek(0)
+        pdf.add_image(img_buffer)
+        plt.close(fig)
+
+    # AI 建议
+    if "ai_advice" in data_dict:
+        pdf.add_title("3. AI 财务优化建议")
+        pdf.add_text(data_dict["ai_advice"])
+
+    # 家庭财务
+    if "monthly_income" in data_dict:
+        pdf.add_title("4. 家庭财务概览")
+        budget = (
+            f"月收入：{data_dict['monthly_income']:,.0f} 元\n"
+            f"月支出：{data_dict['monthly_expense']:,.0f} 元\n"
+            f"月结余：{data_dict['monthly_savings']:,.0f} 元\n"
+            f"应急基金：{data_dict['emergency_fund']:,.0f} 元\n"
+            f"净资产：{data_dict['net_worth']:,.0f} 元"
+        )
+        pdf.add_text(budget)
+
+    return pdf.output(dest='S')
+
+
+# ------------------ 调用 Qwen 大模型获取 AI 建议 ------------------
+
+def get_ai_financial_advice(user_data):
+    """获取AI财务建议"""
+    try:
+        api_key = st.secrets["QWEN_API_KEY"]
+        url = "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation"
+    except:
+        return "⚠️ 未配置 Qwen API Key，请在 Secrets 中设置。"
+
+    prompt = f"""
+    你是一位专业的家庭财务规划师，请根据以下信息给出3条具体建议：
+
+    【基本信息】
+    - 贷款总额：{user_data['total_loan']:,.0f}元，利率{user_data['rate']*100:.1f}%，期限{user_data['term_years']}年
+    - 提前还款：{user_data['prepayment_strategy']}，预计{user_data['final_month']//12}年内还清
+    - 总利息：{user_data['total_interest']:,.0f}元
+    - 月收入：{user_data.get('monthly_income',0):,.0f}元，支出：{user_data.get('monthly_expense',0):,.0f}元
+    - 月结余：{user_data.get('monthly_savings',0):,.0f}元
+    - 应急基金：{user_data.get('emergency_fund',0):,.0f}元
+    - 投资预期收益：{user_data.get('invest_return',0)*100:.1f}%
+
+    请分析：
+    1. 当前提前还款策略是否最优？建议"缩短年限"还是"减少月供"？
+    2. 应急基金是否充足？储蓄率是否健康？
+    3. 若有闲钱，应优先还贷还是投资？推荐低风险投资方向。
+
+    要求：语言亲切，建议具体，不超过300字。
+    """
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "model": "qwen-max",
+        "input": {"messages": [{"role": "user", "content": prompt}]},
+        "parameters": {"result_format": "text", "temperature": 0.5}
+    }
+
+    try:
+        response = requests.post(url, headers=headers, json=payload, timeout=30)
+        if response.status_code == 200:
+            return response.json()["output"]["text"]
+        else:
+            return f"❌ API错误：{response.status_code}"
+    except Exception as e:
+        return f"❌ 请求失败：{str(e)}"
+
+# ------------------ Streamlit 主界面 ------------------
+
+st.set_page_config(page_title="AI家庭财务仪表盘", layout="wide")
+st.title("🏠 AI家庭财务仪表盘 + 贷款优化")
+
+tab1, tab2 = st.tabs(["📊 贷款模拟", "📈 家庭财务"])
+
+# ------------------ 贷款模拟主逻辑修复 ------------------
+with tab1:
+    st.header("🏦 贷款与提前还款模拟")
+
+    with st.sidebar:
+        st.subheader("📝 贷款设置")
+        loan_type = st.radio("贷款类型", ["纯商贷", "公积金+商贷"])
+
+        if loan_type == "纯商贷":
+            total_loan = st.number_input("商业贷款总额（元）", 100000, 10000000, 680000, step=10000)
+            commercial_rate = st.slider("商贷年利率（%）", 1.0, 10.0, 3.0, key="c1") / 100
+            fund_loan = 0
+            fund_rate = 0
+            commercial_loan = total_loan
+        else:
+            fund_loan = st.number_input("公积金贷款（元）", 0, 1000000, 300000, step=10000)
+            fund_rate = st.slider("公积金年利率（%）", 1.0, 5.0, 3.25, key="f1") / 100
+            commercial_loan = st.number_input("商业贷款（元）", 0, 10000000, 380000, step=10000)
+            commercial_rate = st.slider("商贷年利率（%）", 1.0, 10.0, 3.0, key="c2") / 100
+            total_loan = fund_loan + commercial_loan
+
+        term_years = st.slider("贷款期限（年）", 5, 30, 30)
+        term_months = term_years * 12
+
+        st.subheader("🔄 提前还款")
+        initial_month = st.number_input("首次提前还款（第几个月）", 1, 120, 6)
+        initial_prepay = st.number_input("首次金额（元）", 0, 1000000, 180000, step=10000)
+        freq = st.radio("后续频率", ["每年", "每月", "仅一次"])
+        amount = st.number_input("每次金额（元）", 10000, 500000, 100000, step=10000)
+        method = st.radio("提前还款后", ["缩短年限", "减少月供"])
+        reduction = "shorten_term" if method == "缩短年限" else "reduce_payment"
+
+        st.subheader("📈 投资对比")
+        invest_ret = st.slider("年投资收益率（%）", 0.0, 15.0, 4.0) / 100
+
+    if st.button("开始模拟"):
+        with st.spinner("正在计算..."):
+            histories = {}
+            results = {}
+
+            for name, P, r in [("商贷", commercial_loan, commercial_rate), ("公积金", fund_loan, fund_rate)]:
+                if P <= 0: 
+                    continue
+                hist, months, interest, final_pmt = simulate_prepayment(
+                    P, r, term_months, initial_month, initial_prepay, amount,
+                    "yearly" if freq == "每年" else "monthly", reduction
+                )
+                histories[name] = hist
+                results[name] = {"months": months, "interest": interest, "final_pmt": final_pmt}
+
+            # 合并总本金 - 使用 DataFrame 对齐月份
+            df_commercial = pd.DataFrame(histories["商贷"], columns=["month", "balance"])
+
+            # 只有在公积金贷款 > 0 时才处理公积金数据
+            if fund_loan > 0:
+                df_fund = pd.DataFrame(histories["公积金"], columns=["month", "balance"])
+            else:
+                df_fund = pd.DataFrame(columns=["month", "balance"])  # 创建空DataFrame
+
+            # 合并两个贷款的余额，按月份对齐
+            df_merged = df_commercial.set_index('month').join(df_fund.set_index('month'), lsuffix='_com', rsuffix='_fund')
+            df_merged['total_balance'] = df_merged['balance_com'].fillna(0) + df_merged['balance_fund'].fillna(0)
+            df_merged = df_merged.reset_index().sort_values('month')
+
+            # ✅ 关键修复：强制转换为数值类型并清理
+            df_merged['total_balance'] = pd.to_numeric(df_merged['total_balance'], errors='coerce')
+            df_merged = df_merged.dropna(subset=['total_balance'])
+            df_merged = df_merged[df_merged['total_balance'] >= 0]
+            df_merged = df_merged[np.isfinite(df_merged['total_balance'])]
+
+            # 计算还清时间
+            total_months = int(df_merged[df_merged['total_balance'] <= 100]['month'].min() or df_merged['month'].max())
+            total_interest = sum(r["interest"] for r in results.values())
+            initial_payment = calculate_monthly_payment(total_loan, commercial_rate, term_months)
+
+            # 保存数据
+            loan_data = {
+                'total_loan': total_loan,
+                'term_years': term_years,
+                'rate': commercial_rate,
+                'initial_payment': initial_payment,
+                'prepayment_strategy': f"{freq}提前还{amount/10000:.0f}万",
+                'final_month': total_months,
+                'total_interest': total_interest
+            }
+            st.session_state['loan_data'] = loan_data
+
+            # 绘图
+            fig1, ax1 = plt.subplots(figsize=(8, 4))
+            try:
+                # 确保数据类型正确
+                months = np.array(df_merged['month'].tolist(), dtype=np.float64)
+                balances = np.array(df_merged['total_balance'].tolist(), dtype=np.float64) / 10000.0
+                
+                # 清理无效数据
+                valid_mask = np.isfinite(months) & np.isfinite(balances)
+                months_valid = months[valid_mask]
+                balances_valid = balances[valid_mask]
+                
+                if len(months_valid) > 0:
+                    ax1.plot(months_valid, balances_valid, 'b-', linewidth=2, label="剩余本金")
+                    ax1.fill_between(months_valid, 0, balances_valid, alpha=0.3, color='blue')
+                    ax1.set_title("贷款剩余本金变化曲线")
+                    ax1.set_xlabel("还款月数")
+                    ax1.set_ylabel("本金（万元）")
+                    ax1.grid(True, alpha=0.3)
+                    st.pyplot(fig1)
+                else:
+                    st.error("数据错误：无法生成贷款剩余本金图表")
+            except Exception as e:
+                st.error(f"绘图错误：{str(e)}")
+                st.write("数据示例：")
+                st.write(df_merged[['month', 'total_balance']].head())
+
+            st.success(f"✅ 预计第 {total_months} 个月还清（约 {total_months//12} 年 {total_months%12} 个月）")
+            st.write(f"💰 总利息支出：{total_interest:,.0f} 元")
+
+            # 投资对比
+            saved_interest = total_loan * 0.03 * term_years - total_interest
+            future_value = initial_prepay * (1 + invest_ret/12)**total_months
+            st.write(f"🔹 若投资（年化{invest_ret*100:.1f}%），终值约：{future_value:,.0f} 元")
+            st.write(f"🔹 提前还款节省利息：{saved_interest:,.0f} 元")
+            if future_value > saved_interest:
+                st.warning("⚠️ 在当前收益下，投资可能更划算")
+            else:
+                st.success("✅ 提前还款更优")
+
+            # 生成 PDF
+            pdf_buffer = generate_pdf_report(loan_data, {"剩余本金曲线": fig1})
+            st.download_button("📄 下载PDF报告", pdf_buffer, "financial_report.pdf")
+
+        # AI 建议按钮
+        if st.button("🧠 获取AI优化建议"):
+            if 'loan_data' not in st.session_state:
+                st.warning("请先运行贷款模拟。")
+            else:
+                user_data = st.session_state['loan_data'].copy()
+                user_data.update({
+                    'monthly_income': st.session_state.get('monthly_income', 0),
+                    'monthly_expense': st.session_state.get('monthly_expense', 0),
+                    'monthly_savings': st.session_state.get('monthly_savings', 0),
+                    'emergency_fund': st.session_state.get('emergency_fund', 0),
+                    'net_worth': st.session_state.get('net_worth', 0),
+                    'invest_return': invest_ret
+                })
+                with st.spinner("AI 分析中..."):
+                    ai_advice = get_ai_financial_advice(user_data)
+                    st.markdown("### 🧠 AI 财务建议")
+                    st.write(ai_advice)
+                    st.session_state['loan_data']['ai_advice'] = ai_advice
+
+# ============ TAB 2: 家庭财务 ============
+with tab2:
+    st.header("📊 家庭财务仪表盘")
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        monthly_income = st.number_input("月收入（元）", 5000, 500000, 30000, key="inc")
+    with col2:
+        monthly_expense = st.number_input("月支出（元）", 2000, 400000, 20000, key="exp")
+    with col3:
+        emergency_fund = st.number_input("应急基金（元）", 10000, 1000000, 100000, key="emg")
+
+    col4, col5 = st.columns(2)
+    with col4:
+        net_worth = st.number_input("净资产（元）", 0, 10000000, 500000, key="net")
+    with col5:
+        st.write("### 财务健康指标")
+        
+    # 计算财务指标
+    monthly_savings = monthly_income - monthly_expense
+    savings_rate = monthly_savings / monthly_income if monthly_income > 0 else 0
+    emergency_months = emergency_fund / monthly_expense if monthly_expense > 0 else 0
+    
+    # 显示指标
+    st.metric("月结余", f"{monthly_savings:,} 元", 
+              delta=f"{monthly_savings/monthly_income*100:.1f}%" if monthly_income > 0 else "0%")
+    st.metric("储蓄率", f"{savings_rate*100:.1f}%")
+    st.metric("应急基金覆盖月数", f"{emergency_months:.1f} 个月")
+    
+    # 保存到session state
+    st.session_state['monthly_income'] = monthly_income
+    st.session_state['monthly_expense'] = monthly_expense
+    st.session_state['monthly_savings'] = monthly_savings
+    st.session_state['emergency_fund'] = emergency_fund
+    st.session_state['net_worth'] = net_worth
+    
+    # 财务建议
+    st.subheader("💡 财务健康分析")
+    
+    if savings_rate < 0.1:
+        st.error("⚠️ 储蓄率过低，建议减少不必要支出")
+    elif savings_rate < 0.2:
+        st.warning("⚠️ 储蓄率偏低，建议优化支出结构")
+    else:
+        st.success("✅ 储蓄率健康")
+        
+    if emergency_months < 3:
+        st.error("⚠️ 应急基金不足，建议优先储备3-6个月生活费")
+    elif emergency_months < 6:
+        st.warning("⚠️ 应急基金偏少，建议继续补充")
+    else:
+        st.success("✅ 应急基金充足")
+        
+    # 饼图可视化
+    if monthly_income > 0:
+        fig, ax = plt.subplots(figsize=(6, 6))
+        labels = ['月支出', '月结余']
+        sizes = [monthly_expense, monthly_savings]
+        colors = ['#ff9999', '#66b3ff']
+        
+        ax.pie(sizes, labels=labels, colors=colors, autopct='%1.1f%%', startangle=90)
+        ax.axis('equal')
+        st.pyplot(fig)
+        emergency_fund = st.number_input("应急基金（元）", 0, 1000000, 100000, key="ef")
+
+    monthly_savings = monthly_income - monthly_expense
+    net_worth = st.number_input("净资产（元）", 0, 10000000, 500000, key="nw")
+
+    st.session_state['monthly_income'] = monthly_income
+    st.session_state['monthly_expense'] = monthly_expense
+    st.session_state['monthly_savings'] = monthly_savings
+    st.session_state['emergency_fund'] = emergency_fund
+    st.session_state['net_worth'] = net_worth
+
+    # 收支饼图
+    try:
+        fig2, ax2 = plt.subplots(figsize=(6, 4))
+        labels = ['支出', '储蓄']
+        sizes = [float(monthly_expense), float(max(monthly_savings, 0))]
+        if sum(sizes) > 0:
+            ax2.pie(sizes, labels=labels, autopct='%1.1f%%', colors=['#ff9999','#66b3ff'])
+            ax2.set_title("月收支分布")
+            st.pyplot(fig2)
+        else:
+            st.warning("请输入有效的收入和支出数据")
+    except Exception as e:
+        st.error(f"图表生成错误: {str(e)}")
+
+    # 净资产预测
+    try:
+        months_ahead = 60
+        proj = [float(net_worth + monthly_savings * m) for m in range(months_ahead)]
+        
+        fig3, ax3 = plt.subplots(figsize=(8, 4))
+        months = np.array(range(months_ahead))
+        values = np.array(proj) / 10000.0
+        
+        # 清理无效数据
+        valid_mask = np.isfinite(values)
+        if np.any(valid_mask):
+            ax3.plot(months[valid_mask], values[valid_mask], 'g-', linewidth=2)
+            ax3.set_title("净资产增长预测（5年）")
+            ax3.set_xlabel("月份")
+            ax3.set_ylabel("净资产（万元）")
+            ax3.grid(True, alpha=0.3)
+            st.pyplot(fig3)
+        else:
+            st.warning("请输入有效的净资产数据")
+    except Exception as e:
+        st.error(f"图表生成错误: {str(e)}")
+
+    st.write(f"✅ 月结余：{monthly_savings:,.0f} 元")
+    st.write(f"✅ 建议应急基金：{monthly_expense*3:,.0f} ~ {monthly_expense*6:,.0f} 元")
+    if emergency_fund < monthly_expense * 3:
+        st.warning("⚠️ 应急基金不足")
+
+    if 'loan_data' in st.session_state:
+        st.info("📌 当前贷款建议：" + st.session_state['loan_data'].get('ai_advice', '请先获取AI建议'))
+
+
+# ============ 页面底部 ============
+st.markdown("---")
+st.caption("💡 提示：本工具仅供参考，实际财务决策请结合个人情况。")
+st.caption("💡 部署说明：使用 streamlit run app.py 启动应用，不要用 python app.py")
